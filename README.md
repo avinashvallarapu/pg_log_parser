@@ -64,6 +64,9 @@ python3 pg_conn_report.py parse logs/pghost01__main
 # incremental: skip instances whose events.csv is already newer than their logs:
 python3 pg_conn_report.py parse logs/ --skip-existing
 
+# only parse events at/after a UTC time:
+python3 pg_conn_report.py parse logs/ --begin-time "2026-01-15 00:00"
+
 # 2. report: aggregate a chosen set of instances -> CSV + text + HTML
 python3 pg_conn_report.py report logs/ --out-dir report --freq 300
 
@@ -89,8 +92,9 @@ Because events are stored one row per event, you can re‑`report` at any `--fre
 | file | contents |
 |---|---|
 | `report_buckets.csv` | `bucket_start,server,cluster,instance,database,user,connected_success,connected_failure,disconnected` |
+| `report_sources.csv` | per (instance, database, user, source IP): connections, disconnections, auth_failures - which IP the errors come from and which database |
 | `report_summary.txt` | connections by auth method (PAM vs direct), top auth‑failure users, failures by auth type, top talkers |
-| `report.html` | self‑contained interactive dashboard (inline SVG + vanilla JS, no libraries): PAM-vs-direct + top-offender charts, and a connections-over-time chart with a granularity switch (1 min / 15 min / hourly / daily) and hover tooltips showing the time and counts |
+| `report.html` | self‑contained interactive dashboard (inline SVG + vanilla JS, no libraries): PAM-vs-direct + top-offender charts, and a connections-over-time chart with a granularity switch (1 min / 15 min / hourly / daily) and hover tooltips showing the time and counts; plus a per-source table (user, IP, database, instance) |
 
 ## Event mapping
 

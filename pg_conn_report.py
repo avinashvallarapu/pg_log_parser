@@ -35,6 +35,7 @@ Examples:
   pg_conn_report.py parse  logs/                       # parse every instance under logs/
   pg_conn_report.py parse  logs/pghost01__main         # parse just ONE instance
   pg_conn_report.py parse  logs/ --skip-existing       # only parse instances not yet done
+  pg_conn_report.py parse  logs/ --begin-time "2026-01-15 00:00"   # only events at/after (UTC)
   pg_conn_report.py report logs/ --out-dir report --freq 300
   pg_conn_report.py report logs/pghost01__main logs/pghost02__main --out-dir r
 """
@@ -121,9 +122,11 @@ def split_instance(name, sep):
 
 
 # --- stage 1: parse logs -> events.csv --------------------------------------------
-def logs_to_events(paths, server, cluster, instance):
+def logs_to_events(paths, server, cluster, instance, begin=None):
     """Yield normalized event dicts. Correlates session -> auth method so a successful
-    connection carries the method logged on its 'connection authenticated' line."""
+    connection carries the method logged on its 'connection authenticated' line.
+    begin (naive UTC datetime) drops events before it, but auth-method correlation still
+    runs across the boundary so a connection authenticated just before begin is attributed."""
     session_method = {}          # session id -> auth method (from 'connection authenticated')
     for path in paths:
         with open(path, "r", errors="replace") as fh:
@@ -145,6 +148,9 @@ def logs_to_events(paths, server, cluster, instance):
                     if sess and m:
                         session_method[sess] = m.group(1)
                     continue                                  # not an emitted row itself
+
+                if begin is not None and ts < begin:          # --begin-time: skip older events
+                    continue
 
                 if "connection authorized" in msg:
                     yield dict(base, action="connected", result="success",
@@ -183,7 +189,21 @@ def events_up_to_date(instance_dir, logs):
     return os.path.getmtime(out) >= max(os.path.getmtime(f) for f in logs)
 
 
+def parse_begin(s):
+    """Parse a --begin-time value (UTC): 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' or with seconds."""
+    s = s.strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        s += " 00:00:00"
+    elif re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$", s):
+        s += ":00"
+    dt = parse_ts(s)
+    if dt is None:
+        sys.exit(f"--begin-time: cannot parse '{s}' (use UTC 'YYYY-MM-DD[ HH:MM[:SS]]')")
+    return dt
+
+
 def cmd_parse(args):
+    begin = parse_begin(args.begin_time) if args.begin_time else None
     # each ROOT can be an instance folder itself or a directory containing several;
     # multiple ROOTs let you target a specific subset. Dedup while preserving order.
     seen, dirs = set(), []
@@ -200,7 +220,9 @@ def cmd_parse(args):
     for d in dirs:
         name = os.path.basename(os.path.normpath(d))
         logs = find_log_files(d, args.glob)
-        if args.skip_existing and events_up_to_date(d, logs):
+        # --skip-existing is mtime-based; with --begin-time we always re-parse so the
+        # time window is honored rather than trusting a possibly-stale events.csv.
+        if args.skip_existing and begin is None and events_up_to_date(d, logs):
             print(f"skipped {name:28} (events.csv already up to date)")
             skipped += 1
             continue
@@ -210,7 +232,7 @@ def cmd_parse(args):
         with open(out, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=EVENT_COLS)
             w.writeheader()
-            for ev in logs_to_events(logs, server, cluster, name):
+            for ev in logs_to_events(logs, server, cluster, name, begin):
                 w.writerow(ev)
                 n += 1
         grand += n
@@ -252,6 +274,8 @@ def load_events(dirs, freq):
     # -> [connections, disconnections, auth_failures]. The browser re-buckets from this.
     inst_minute = defaultdict(lambda: defaultdict(lambda: [0, 0, 0]))
     minidx = {C_OK: 0, D_OK: 1, C_FAIL: 2}
+    # per source: (instance, db, user, remote_ip) -> counts. Answers "which IP, which DB".
+    src_tot = defaultdict(lambda: dict.fromkeys(RCOLS, 0))
     instances = []
     for d in dirs:
         instances.append(os.path.basename(os.path.normpath(d)))
@@ -269,6 +293,7 @@ def load_events(dirs, freq):
                 key = (b, r["server"], r["cluster"], r["instance"], r["db"], r["user"])
                 buckets[key][col] += 1
                 user_tot[r["user"]][col] += 1
+                src_tot[(r["instance"], r["db"], r["user"], r["remote"] or "")][col] += 1
                 me = calendar.timegm(ts.timetuple())           # naive-UTC -> epoch
                 inst_minute[r["instance"]][me - me % 60][minidx[col]] += 1
                 if col == C_FAIL:
@@ -276,7 +301,8 @@ def load_events(dirs, freq):
                 elif col == C_OK:
                     # blank method = no 'connection authenticated' line = trust/no-auth
                     authtype_conn[r["auth_type"] or "(none/trust)"] += 1
-    return buckets, user_tot, authtype_fail, authtype_conn, inst_minute, instances
+    return (buckets, user_tot, authtype_fail, authtype_conn,
+            inst_minute, src_tot, instances)
 
 
 def pam_vs_direct(authtype_conn):
@@ -298,7 +324,24 @@ def write_buckets_csv(buckets, path):
     return len(rows)
 
 
-def write_summary_txt(user_tot, authtype_fail, authtype_conn, instances, freq, path):
+def sources_sorted(src_tot):
+    """(instance, db, user, ip, counts) rows, worst auth failures (then connections) first."""
+    return sorted(
+        ((inst, db, user, ip, c) for (inst, db, user, ip), c in src_tot.items()),
+        key=lambda r: (r[4][C_FAIL], r[4][C_OK]), reverse=True)
+
+
+def write_sources_csv(src_tot, path):
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["instance", "database", "user", "remote_ip",
+                    "connections", "disconnections", "auth_failures"])
+        for inst, db, user, ip, c in sources_sorted(src_tot):
+            w.writerow([inst, db, user, ip, c[C_OK], c[D_OK], c[C_FAIL]])
+    return len(src_tot)
+
+
+def write_summary_txt(user_tot, authtype_fail, authtype_conn, src_tot, instances, freq, path):
     lines = []
     lines.append("PostgreSQL connection / auth report")
     lines.append("=" * 60)
@@ -327,6 +370,15 @@ def write_summary_txt(user_tot, authtype_fail, authtype_conn, instances, freq, p
     lines.append("Failures by auth_type:")
     for a, n in sorted(authtype_fail.items(), key=lambda x: -x[1]):
         lines.append(f"  {n:>8}  {a}")
+    lines.append("")
+    lines.append("Top sources by auth failures  (user @ IP -> db on instance):")
+    src = sources_sorted(src_tot)
+    shown = [r for r in src if r[4][C_FAIL]][:20] or src[:20]
+    lines.append(f"  {'conns':>8} {'disc':>8} {'fail':>6}  user @ ip -> db [instance]")
+    for inst, db, user, ip, c in shown:
+        lines.append(f"  {c[C_OK]:>8} {c[D_OK]:>8} {c[C_FAIL]:>6}  "
+                     f"{user} @ {ip or '(local)'} -> {db} [{inst}]")
+    lines.append("  (full detail in report_sources.csv)")
     lines.append("")
     lines.append("Top users by connections:")
     for u, c in sorted(user_tot.items(), key=lambda x: -x[1][C_OK])[:15]:
@@ -508,7 +560,8 @@ def choose_default_gran(inst_minute):
     return 86400           # else -> daily
 
 
-def build_html(buckets, user_tot, authtype_fail, authtype_conn, inst_minute, instances, freq, path):
+def build_html(buckets, user_tot, authtype_fail, authtype_conn,
+               inst_minute, src_tot, instances, freq, path):
     tot_conn = sum(c[C_OK] for c in user_tot.values())
     tot_disc = sum(c[D_OK] for c in user_tot.values())
     tot_fail = sum(c[C_FAIL] for c in user_tot.values())
@@ -571,6 +624,27 @@ def build_html(buckets, user_tot, authtype_fail, authtype_conn, inst_minute, ins
         p.append(f"<tr{cls}><td>{html.escape(u)}</td><td>{c[C_OK]:,}</td>"
                  f"<td>{c[D_OK]:,}</td><td>{c[C_FAIL]:,}</td></tr>")
     p.append("</table></div>")
+
+    # by source: which user, from which IP, into which database and instance
+    p.append('<div class="card"><h2>Connections by source (user + IP + database)</h2>'
+             '<div class="cap">which IP the errors come from, and which database / '
+             'instance &middot; sorted by auth failures, then connections '
+             '&middot; full detail in report_sources.csv</div>')
+    p.append("<div style='overflow-x:auto'><table><tr><th>instance</th><th>database</th>"
+             "<th>user</th><th>IP</th><th>connections</th><th>disconnections</th>"
+             "<th>auth failures</th></tr>")
+    src = sources_sorted(src_tot)
+    for inst, db, user, ip, c in src[:60]:
+        cls = ' class="bad"' if c[C_FAIL] else ""
+        p.append(f"<tr{cls}><td>{html.escape(inst)}</td><td>{html.escape(db)}</td>"
+                 f"<td>{html.escape(user)}</td><td>{html.escape(ip or '(local)')}</td>"
+                 f"<td>{c[C_OK]:,}</td><td>{c[D_OK]:,}</td><td>{c[C_FAIL]:,}</td></tr>")
+    p.append("</table></div>")
+    if len(src) > 60:
+        p.append(f'<div class="cap">showing top 60 of {len(src):,} sources '
+                 f'(see report_sources.csv for all)</div>')
+    p.append("</div>")
+
     p.append("</div>")                        # .wrap
     p.append('<div id="tip" class="tip"></div>')
 
@@ -595,21 +669,25 @@ def cmd_report(args):
     if not dirs:
         sys.exit(f"no instance folders with {EVENTS} found (run `parse` first)")
     (buckets, user_tot, authtype_fail, authtype_conn,
-     inst_minute, instances) = load_events(dirs, args.freq)
+     inst_minute, src_tot, instances) = load_events(dirs, args.freq)
     os.makedirs(args.out_dir, exist_ok=True)
 
     bpath = os.path.join(args.out_dir, "report_buckets.csv")
     nrows = write_buckets_csv(buckets, bpath)
+    srcpath = os.path.join(args.out_dir, "report_sources.csv")
+    nsrc = write_sources_csv(src_tot, srcpath)
     spath = os.path.join(args.out_dir, "report_summary.txt")
-    text = write_summary_txt(user_tot, authtype_fail, authtype_conn, instances, args.freq, spath)
+    text = write_summary_txt(user_tot, authtype_fail, authtype_conn, src_tot,
+                             instances, args.freq, spath)
 
     print(text)
     print(f"Wrote {bpath} ({nrows} rows)")
+    print(f"Wrote {srcpath} ({nsrc} sources)")
     print(f"Wrote {spath}")
     if not args.no_html:
         hpath = os.path.join(args.out_dir, "report.html")
         build_html(buckets, user_tot, authtype_fail, authtype_conn,
-                   inst_minute, instances, args.freq, hpath)
+                   inst_minute, src_tot, instances, args.freq, hpath)
         print(f"Wrote {hpath}")
 
 
@@ -628,6 +706,9 @@ def main(argv=None):
     p.add_argument("--skip-existing", action="store_true",
                    help="skip an instance whose events.csv is newer than all its logs "
                         "(incremental: don't re-parse instances already done)")
+    p.add_argument("--begin-time", metavar="UTC",
+                   help="only parse events at/after this UTC time "
+                        "('YYYY-MM-DD', 'YYYY-MM-DD HH:MM', or with seconds)")
     p.add_argument("--sep", default="__", help="server/cluster separator in folder names (default '__')")
     p.add_argument("--glob", default=DEFAULT_GLOB, help=f"log filename glob (default '{DEFAULT_GLOB}')")
     p.set_defaults(func=cmd_parse)
