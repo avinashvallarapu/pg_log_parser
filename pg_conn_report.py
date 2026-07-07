@@ -538,7 +538,8 @@ def build_html(buckets, user_tot, authtype_fail, authtype_conn, inst_minute, ins
     p.append("</div>")
 
     p.append('<div class="card"><h2>Top auth-failure users</h2>'
-             '<div class="cap">who is bombing the KDC / PAM with bad credentials</div>'
+             '<div class="cap">who is bombing the KDC / PAM with bad credentials or '
+             'failed authentication</div>'
              + svg_hbars(fail_items, "--s-fail", "no auth failures in this selection")
              + "</div>")
     p.append('<div class="card"><h2>Connections by authentication method</h2>'
