@@ -39,9 +39,11 @@ Examples:
   pg_conn_report.py report logs/pghost01__main logs/pghost02__main --out-dir r
 """
 import argparse
+import calendar
 import csv
 import glob
 import html
+import json
 import os
 import re
 import sys
@@ -246,6 +248,10 @@ def load_events(dirs, freq):
     user_tot = defaultdict(lambda: dict.fromkeys(RCOLS, 0))    # user
     authtype_fail = defaultdict(int)                           # auth_type -> failures
     authtype_conn = defaultdict(int)                           # auth_type -> successful conns
+    # minute-resolution per instance for the interactive chart: inst -> minute_epoch(UTC)
+    # -> [connections, disconnections, auth_failures]. The browser re-buckets from this.
+    inst_minute = defaultdict(lambda: defaultdict(lambda: [0, 0, 0]))
+    minidx = {C_OK: 0, D_OK: 1, C_FAIL: 2}
     instances = []
     for d in dirs:
         instances.append(os.path.basename(os.path.normpath(d)))
@@ -263,12 +269,14 @@ def load_events(dirs, freq):
                 key = (b, r["server"], r["cluster"], r["instance"], r["db"], r["user"])
                 buckets[key][col] += 1
                 user_tot[r["user"]][col] += 1
+                me = calendar.timegm(ts.timetuple())           # naive-UTC -> epoch
+                inst_minute[r["instance"]][me - me % 60][minidx[col]] += 1
                 if col == C_FAIL:
                     authtype_fail[r["auth_type"] or "unknown"] += 1
                 elif col == C_OK:
                     # blank method = no 'connection authenticated' line = trust/no-auth
                     authtype_conn[r["auth_type"] or "(none/trust)"] += 1
-    return buckets, user_tot, authtype_fail, authtype_conn, instances
+    return buckets, user_tot, authtype_fail, authtype_conn, inst_minute, instances
 
 
 def pam_vs_direct(authtype_conn):
@@ -353,45 +361,9 @@ def svg_hbars(items, var, empty="(none)"):
     return "".join(out)
 
 
-def svg_lines(buckets, series, freq):
-    """series = {name: (values, css_var)}. Multi-line chart with grid + legend + hover."""
-    if not buckets:
-        return '<p class="muted">(no data)</p>'
-    W, H, ml, mr, mt, mb = 700, 230, 48, 16, 30, 46
-    pw, ph = W - ml - mr, H - mt - mb
-    ymax = max([max(v) for v, _ in series.values() if v] + [1])
-    n = len(buckets)
-    def X(i): return ml + (pw * i / (n - 1) if n > 1 else pw / 2)
-    def Y(v): return mt + ph - (ph * v / ymax)
-    out = [f'<svg viewBox="0 0 {W} {H}" role="img">']
-    # gridlines + y ticks at 0, 1/2, 1
-    for f in (0, 0.5, 1.0):
-        yy = mt + ph - ph * f
-        out.append(f'<line class="grid" x1="{ml}" y1="{yy:.0f}" x2="{ml+pw}" y2="{yy:.0f}"/>')
-        out.append(f'<text class="tick" x="{ml-6}" y="{yy+3:.0f}" text-anchor="end">{round(ymax*f)}</text>')
-    out.append(f'<line class="axis" x1="{ml}" y1="{mt+ph}" x2="{ml+pw}" y2="{mt+ph}"/>')
-    for i in (0, n // 2, n - 1):
-        out.append(f'<text class="tick" x="{X(i):.0f}" y="{mt+ph+14:.0f}" text-anchor="middle">'
-                   f'{buckets[i].strftime("%m-%d %H:%M")}</text>')
-    for name, (vals, var) in series.items():
-        pts = " ".join(f"{X(i):.1f},{Y(v):.1f}" for i, v in enumerate(vals))
-        out.append(f'<polyline fill="none" stroke="var({var})" stroke-width="2" '
-                   f'stroke-linejoin="round" points="{pts}"/>')
-        for i, v in enumerate(vals):
-            out.append(f'<circle cx="{X(i):.1f}" cy="{Y(v):.1f}" r="7" fill="transparent">'
-                       f'<title>{html.escape(name)} · {buckets[i].strftime("%m-%d %H:%M")}: {v}</title>'
-                       f'</circle>')
-            if n <= 24:
-                out.append(f'<circle cx="{X(i):.1f}" cy="{Y(v):.1f}" r="2.6" fill="var({var})"/>')
-    # legend (swatch + ink label — identity never color-only)
-    lx = ml
-    for name, (_v, var) in series.items():
-        out.append(f'<rect x="{lx}" y="{mt-14}" width="10" height="10" rx="2" fill="var({var})"/>')
-        out.append(f'<text class="lgd" x="{lx+14}" y="{mt-5}">{html.escape(name)}</text>')
-        lx += 30 + len(name) * 6.4
-    out.append("</svg>")
-    return "".join(out)
-
+# NOTE: the per-instance time-series charts are rendered in the browser (see TS_JS) so the
+# viewer can switch granularity (1 min / 15 min / hourly / daily) and hover for exact
+# values — the connection counts are embedded at minute resolution and re-bucketed live.
 
 _LIGHT_TOKENS = (
  "--surface:#fcfcfb;--page:#f9f9f7;--text-primary:#0b0b0b;--text-secondary:#52514e;"
@@ -437,10 +409,106 @@ th:first-child,td:first-child{text-align:left}
 th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 td{font-variant-numeric:tabular-nums}
 tr.bad td{background:var(--fail-wash)}
+.chart-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.gran{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.gran button{background:var(--surface);color:var(--text-secondary);border:0;
+ padding:5px 11px;font:inherit;font-size:12px;cursor:pointer}
+.gran button+button{border-left:1px solid var(--border)}
+.gran button.on{background:var(--s-conn);color:#fff}
+.gran button:focus-visible{outline:2px solid var(--s-conn);outline-offset:-2px}
+.ts h3{font-size:13px;margin:0 0 4px;color:var(--text-secondary)}
+svg .xhair{stroke:var(--muted);stroke-dasharray:3 3;stroke-width:1}
+.tip{position:fixed;z-index:20;pointer-events:none;display:none;font-size:12px;
+ background:var(--surface);border:1px solid var(--border);border-radius:8px;
+ padding:8px 10px;box-shadow:0 6px 20px rgba(0,0,0,.18)}
+.tip .tt-t{color:var(--muted);margin-bottom:5px;font-variant-numeric:tabular-nums}
+.tip .tt-r{display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums;line-height:1.5}
+.tip .sw{width:9px;height:9px;border-radius:2px;display:inline-block;flex:none}
+"""
+
+# Client-side time-series: re-buckets the minute-resolution data (TSDATA) to the selected
+# granularity, redraws each instance's SVG line chart, and shows a crosshair tooltip with
+# the time and per-series counts on hover. Vanilla JS, no libraries. TSDATA/TSG injected.
+TS_JS = r"""
+(function(){
+ var W=700,H=230,ML=48,MR=16,MT=30,MB=46,PW=W-ML-MR,PH=H-MT-MB;
+ var SERIES=[["connections","--s-conn"],["disconnections","--s-disc"],["auth failures","--s-fail"]];
+ var g=TSG, tip=document.getElementById('tip');
+ function X(i,n){return ML+(n>1?PW*i/(n-1):PW/2);}
+ function Y(v,ym){return MT+PH-PH*v/(ym||1);}
+ function p2(n){return (n<10?'0':'')+n;}
+ function fmt(t){var d=new Date(t*1000);
+  var s=d.getUTCFullYear()+'-'+p2(d.getUTCMonth()+1)+'-'+p2(d.getUTCDate());
+  if(g>=86400)return s;
+  if(g>=3600)return s+' '+p2(d.getUTCHours())+':00';
+  return s+' '+p2(d.getUTCHours())+':'+p2(d.getUTCMinutes());}
+ function agg(pts){var m={},o=[];
+  for(var i=0;i<pts.length;i++){var t=pts[i][0]-(pts[i][0]%g);
+   if(!m[t]){m[t]=[t,0,0,0];o.push(t);}
+   m[t][1]+=pts[i][1];m[t][2]+=pts[i][2];m[t][3]+=pts[i][3];}
+  o.sort(function(a,b){return a-b;});return o.map(function(t){return m[t];});}
+ function draw(inst,host){
+  var rows=agg(inst.m),n=rows.length,ym=1;
+  rows.forEach(function(r){ym=Math.max(ym,r[1],r[2],r[3]);});
+  var s='<svg viewBox="0 0 '+W+' '+H+'" role="img">';
+  [0,0.5,1].forEach(function(fr){var yy=MT+PH-PH*fr;
+   s+='<line class="grid" x1="'+ML+'" y1="'+yy+'" x2="'+(ML+PW)+'" y2="'+yy+'"/>';
+   s+='<text class="tick" x="'+(ML-6)+'" y="'+(yy+3)+'" text-anchor="end">'+Math.round(ym*fr)+'</text>';});
+  s+='<line class="axis" x1="'+ML+'" y1="'+(MT+PH)+'" x2="'+(ML+PW)+'" y2="'+(MT+PH)+'"/>';
+  [0,n>>1,n-1].forEach(function(i){if(i>=0&&i<n)
+   s+='<text class="tick" x="'+X(i,n).toFixed(0)+'" y="'+(MT+PH+14)+'" text-anchor="middle">'+fmt(rows[i][0])+'</text>';});
+  SERIES.forEach(function(se,si){
+   var pts=rows.map(function(r,i){return X(i,n).toFixed(1)+','+Y(r[si+1],ym).toFixed(1);}).join(' ');
+   s+='<polyline fill="none" stroke="var('+se[1]+')" stroke-width="2" stroke-linejoin="round" points="'+pts+'"/>';
+   if(n<=60)rows.forEach(function(r,i){s+='<circle cx="'+X(i,n).toFixed(1)+'" cy="'+Y(r[si+1],ym).toFixed(1)+'" r="2.4" fill="var('+se[1]+')"/>';});});
+  s+='<line class="xhair" x1="0" y1="'+MT+'" x2="0" y2="'+(MT+PH)+'" style="display:none"/>';
+  SERIES.forEach(function(se){s+='<circle class="hd" r="3.5" fill="var('+se[1]+')" style="display:none"/>';});
+  var lx=ML;SERIES.forEach(function(se){
+   s+='<rect x="'+lx+'" y="'+(MT-14)+'" width="10" height="10" rx="2" fill="var('+se[1]+')"/>';
+   s+='<text class="lgd" x="'+(lx+14)+'" y="'+(MT-5)+'">'+se[0]+'</text>';lx+=30+se[0].length*6.4;});
+  s+='</svg>';
+  host.innerHTML='<h3>'+inst.name+'</h3>'+s;
+  hover(host.querySelector('svg'),rows,ym,n);}
+ function hover(svg,rows,ym,n){
+  var xh=svg.querySelector('.xhair'),dots=svg.querySelectorAll('.hd');
+  svg.addEventListener('mousemove',function(ev){
+   var rc=svg.getBoundingClientRect(),vx=(ev.clientX-rc.left)/rc.width*W;
+   var i=n>1?Math.round((vx-ML)/(PW/(n-1))):0;i=Math.max(0,Math.min(n-1,i));
+   var rx=X(i,n);xh.setAttribute('x1',rx);xh.setAttribute('x2',rx);xh.style.display='';
+   dots.forEach(function(d,si){d.setAttribute('cx',rx);d.setAttribute('cy',Y(rows[i][si+1],ym));d.style.display='';});
+   var h='<div class="tt-t">'+fmt(rows[i][0])+'</div>';
+   SERIES.forEach(function(se,si){h+='<div class="tt-r"><span class="sw" style="background:var('+se[1]+')"></span>'+se[0]+': <b>'+rows[i][si+1]+'</b></div>';});
+   tip.innerHTML=h;tip.style.display='block';
+   var tw=tip.offsetWidth,x=ev.clientX+14,y=ev.clientY+14;
+   if(x+tw>window.innerWidth)x=ev.clientX-tw-14;
+   tip.style.left=x+'px';tip.style.top=y+'px';});
+  svg.addEventListener('mouseleave',function(){xh.style.display='none';dots.forEach(function(d){d.style.display='none';});tip.style.display='none';});}
+ function renderAll(){var root=document.getElementById('ts-charts');root.innerHTML='';
+  TSDATA.forEach(function(inst){var c=document.createElement('div');c.className='card ts';root.appendChild(c);draw(inst,c);});}
+ var btns=document.querySelectorAll('.gran button');
+ btns.forEach(function(b){b.addEventListener('click',function(){
+  g=+b.getAttribute('data-g');btns.forEach(function(x){x.classList.toggle('on',x===b);});renderAll();});});
+ renderAll();
+})();
 """
 
 
-def build_html(buckets, user_tot, authtype_fail, authtype_conn, instances, freq, path):
+def choose_default_gran(inst_minute):
+    """Pick a sensible starting granularity (seconds) from the data's time span."""
+    mins = [m for inst in inst_minute.values() for m in inst]
+    if not mins:
+        return 3600
+    span = max(mins) - min(mins)
+    if span <= 2 * 3600:
+        return 60          # <=2h -> per minute
+    if span <= 24 * 3600:
+        return 900         # <=1d -> 15 min
+    if span <= 14 * 86400:
+        return 3600        # <=2w -> hourly
+    return 86400           # else -> daily
+
+
+def build_html(buckets, user_tot, authtype_fail, authtype_conn, inst_minute, instances, freq, path):
     tot_conn = sum(c[C_OK] for c in user_tot.values())
     tot_disc = sum(c[D_OK] for c in user_tot.values())
     tot_fail = sum(c[C_FAIL] for c in user_tot.values())
@@ -481,19 +549,16 @@ def build_html(buckets, user_tot, authtype_fail, authtype_conn, instances, freq,
     p.append('<div class="card"><h2>Top talkers — connections</h2>'
              + svg_hbars(conn_items, "--s-conn") + "</div>")
 
-    # per-instance time series
-    per_inst = defaultdict(lambda: defaultdict(lambda: dict.fromkeys(RCOLS, 0)))
-    for (b, _srv, _clu, inst, _db, _u), c in buckets.items():
-        agg = per_inst[inst][b]
-        for col in RCOLS:
-            agg[col] += c[col]
-    for inst in sorted(per_inst):
-        bks = sorted(per_inst[inst])
-        series = {"connections": ([per_inst[inst][b][C_OK] for b in bks], "--s-conn"),
-                  "disconnections": ([per_inst[inst][b][D_OK] for b in bks], "--s-disc"),
-                  "auth failures": ([per_inst[inst][b][C_FAIL] for b in bks], "--s-fail")}
-        p.append(f'<div class="card"><h2>{html.escape(inst)} — over time</h2>'
-                 + svg_lines(bks, series, freq) + "</div>")
+    # per-instance time series — interactive (granularity switch + hover), rendered in JS
+    default_g = choose_default_gran(inst_minute)
+    grans = [(60, "1 min"), (900, "15 min"), (3600, "hourly"), (86400, "daily")]
+    btns = "".join(
+        f'<button data-g="{sec}"{" class=on" if sec == default_g else ""}>{lbl}</button>'
+        for sec, lbl in grans)
+    p.append('<div class="card"><div class="chart-head">'
+             '<h2>Connections over time</h2>'
+             f'<div class="gran" role="group" aria-label="granularity">{btns}</div>'
+             '</div><div id="ts-charts"></div></div>')
 
     # per-user table
     p.append('<div class="card"><h2>Per-user totals</h2>'
@@ -505,12 +570,21 @@ def build_html(buckets, user_tot, authtype_fail, authtype_conn, instances, freq,
         p.append(f"<tr{cls}><td>{html.escape(u)}</td><td>{c[C_OK]:,}</td>"
                  f"<td>{c[D_OK]:,}</td><td>{c[C_FAIL]:,}</td></tr>")
     p.append("</table></div>")
-    p.append("</div>")
+    p.append("</div>")                        # .wrap
+    p.append('<div id="tip" class="tip"></div>')
+
+    # minute-resolution series for the browser: [{name, m:[[epoch,conn,disc,fail], …]}, …]
+    tsdata = []
+    for inst in sorted(inst_minute):
+        pts = [[t, v[0], v[1], v[2]] for t, v in sorted(inst_minute[inst].items())]
+        tsdata.append({"name": inst, "m": pts})
+    script = ("<script>var TSDATA=" + json.dumps(tsdata, separators=(",", ":"))
+              + ";var TSG=" + str(default_g) + ";" + TS_JS + "</script>")
 
     doc = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
            '<meta name="viewport" content="width=device-width, initial-scale=1">'
            "<title>PG connection report</title><style>" + DASH_CSS + "</style></head><body>"
-           + "".join(p) + "</body></html>")
+           + "".join(p) + script + "</body></html>")
     with open(path, "w") as fh:
         fh.write(doc)
 
@@ -519,7 +593,8 @@ def cmd_report(args):
     dirs = find_event_dirs(args.dirs)
     if not dirs:
         sys.exit(f"no instance folders with {EVENTS} found (run `parse` first)")
-    buckets, user_tot, authtype_fail, authtype_conn, instances = load_events(dirs, args.freq)
+    (buckets, user_tot, authtype_fail, authtype_conn,
+     inst_minute, instances) = load_events(dirs, args.freq)
     os.makedirs(args.out_dir, exist_ok=True)
 
     bpath = os.path.join(args.out_dir, "report_buckets.csv")
@@ -532,7 +607,8 @@ def cmd_report(args):
     print(f"Wrote {spath}")
     if not args.no_html:
         hpath = os.path.join(args.out_dir, "report.html")
-        build_html(buckets, user_tot, authtype_fail, authtype_conn, instances, args.freq, hpath)
+        build_html(buckets, user_tot, authtype_fail, authtype_conn,
+                   inst_minute, instances, args.freq, hpath)
         print(f"Wrote {hpath}")
 
 

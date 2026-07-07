@@ -90,7 +90,7 @@ Because events are stored one row per event, you can re‑`report` at any `--fre
 |---|---|
 | `report_buckets.csv` | `bucket_start,server,cluster,instance,database,user,connected_success,connected_failure,disconnected` |
 | `report_summary.txt` | connections by auth method (PAM vs direct), top auth‑failure users, failures by auth type, top talkers |
-| `report.html` | self‑contained dashboard (inline SVG): top offenders, per‑instance time series, per‑user table |
+| `report.html` | self‑contained interactive dashboard (inline SVG + vanilla JS, no libraries): PAM-vs-direct + top-offender charts, and a connections-over-time chart with a granularity switch (1 min / 15 min / hourly / daily) and hover tooltips showing the time and counts |
 
 ## Event mapping
 
