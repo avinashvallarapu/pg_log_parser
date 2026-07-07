@@ -58,6 +58,12 @@ files in a folder are read and merged. Use `--sep` to change the separator.
 # 1. parse: each instance's logs -> a normalized events.csv written INTO its folder
 python3 pg_conn_report.py parse logs/
 
+# parse just ONE instance (leave the already-parsed ones untouched):
+python3 pg_conn_report.py parse logs/pghost01__main
+
+# incremental: skip instances whose events.csv is already newer than their logs:
+python3 pg_conn_report.py parse logs/ --skip-existing
+
 # 2. report: aggregate a chosen set of instances -> CSV + text + HTML
 python3 pg_conn_report.py report logs/ --out-dir report --freq 300
 
