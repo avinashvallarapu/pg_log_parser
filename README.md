@@ -89,7 +89,7 @@ Because events are stored one row per event, you can re‑`report` at any `--fre
 | file | contents |
 |---|---|
 | `report_buckets.csv` | `bucket_start,server,cluster,instance,database,user,connected_success,connected_failure,disconnected` |
-| `report_summary.txt` | top auth‑failure users, failures by auth type, top talkers |
+| `report_summary.txt` | connections by auth method (PAM vs direct), top auth‑failure users, failures by auth type, top talkers |
 | `report.html` | self‑contained dashboard (inline SVG): top offenders, per‑instance time series, per‑user table |
 
 ## Event mapping

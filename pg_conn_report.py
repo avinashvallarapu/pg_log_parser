@@ -245,6 +245,7 @@ def load_events(dirs, freq):
     buckets = defaultdict(lambda: dict.fromkeys(RCOLS, 0))     # (bkt,srv,clu,inst,db,user)
     user_tot = defaultdict(lambda: dict.fromkeys(RCOLS, 0))    # user
     authtype_fail = defaultdict(int)                           # auth_type -> failures
+    authtype_conn = defaultdict(int)                           # auth_type -> successful conns
     instances = []
     for d in dirs:
         instances.append(os.path.basename(os.path.normpath(d)))
@@ -264,7 +265,18 @@ def load_events(dirs, freq):
                 user_tot[r["user"]][col] += 1
                 if col == C_FAIL:
                     authtype_fail[r["auth_type"] or "unknown"] += 1
-    return buckets, user_tot, authtype_fail, instances
+                elif col == C_OK:
+                    # blank method = no 'connection authenticated' line = trust/no-auth
+                    authtype_conn[r["auth_type"] or "(none/trust)"] += 1
+    return buckets, user_tot, authtype_fail, authtype_conn, instances
+
+
+def pam_vs_direct(authtype_conn):
+    """(pam_count, direct_count): direct = every non-PAM method (scram/md5/peer/cert/trust…).
+    PAM is what delegates to the OS PAM stack, i.e. what reaches the Kerberos/KDC."""
+    pam = authtype_conn.get("pam", 0)
+    direct = sum(n for a, n in authtype_conn.items() if a != "pam")
+    return pam, direct
 
 
 def write_buckets_csv(buckets, path):
@@ -278,7 +290,7 @@ def write_buckets_csv(buckets, path):
     return len(rows)
 
 
-def write_summary_txt(user_tot, authtype_fail, instances, freq, path):
+def write_summary_txt(user_tot, authtype_fail, authtype_conn, instances, freq, path):
     lines = []
     lines.append("PostgreSQL connection / auth report")
     lines.append("=" * 60)
@@ -288,6 +300,12 @@ def write_summary_txt(user_tot, authtype_fail, instances, freq, path):
     tot_f = sum(c[C_FAIL] for c in user_tot.values())
     tot_d = sum(c[D_OK] for c in user_tot.values())
     lines.append(f"totals    : {tot_ok} connections, {tot_d} disconnections, {tot_f} auth failures")
+    lines.append("")
+    pam, direct = pam_vs_direct(authtype_conn)
+    lines.append(f"Connections by authentication method  (PAM {pam} | direct/non-PAM {direct}):")
+    for a, n in sorted(authtype_conn.items(), key=lambda x: -x[1]):
+        tag = "   <- PAM (delegates to Kerberos/KDC)" if a == "pam" else ""
+        lines.append(f"  {n:>8}  {a}{tag}")
     lines.append("")
     lines.append("Top auth-failure users (bombing the KDC/PAM):")
     fails = sorted(((u, c[C_FAIL]) for u, c in user_tot.items() if c[C_FAIL]),
@@ -422,24 +440,29 @@ tr.bad td{background:var(--fail-wash)}
 """
 
 
-def build_html(buckets, user_tot, authtype_fail, instances, freq, path):
+def build_html(buckets, user_tot, authtype_fail, authtype_conn, instances, freq, path):
     tot_conn = sum(c[C_OK] for c in user_tot.values())
     tot_disc = sum(c[D_OK] for c in user_tot.values())
     tot_fail = sum(c[C_FAIL] for c in user_tot.values())
+    pam, direct = pam_vs_direct(authtype_conn)
 
     fail_items = sorted(((u, c[C_FAIL]) for u, c in user_tot.items() if c[C_FAIL]),
                         key=lambda x: -x[1])[:15]
     conn_items = sorted(((u, c[C_OK]) for u, c in user_tot.items() if c[C_OK]),
                         key=lambda x: -x[1])[:15]
+    method_items = sorted(authtype_conn.items(), key=lambda x: -x[1])
 
     p = []
     p.append('<div class="wrap">')
     p.append("<h1>PostgreSQL connection &amp; auth report</h1>")
     p.append(f'<p class="sub">Instances: {html.escape(", ".join(sorted(instances)))} '
              f'&middot; bucket {freq}s</p>')
-    # KPI cards
+    # KPI cards — PAM vs direct are first-class so the KDC-relevant volume reads at a glance
     p.append('<div class="kpis">')
-    for num, lbl, bad in [(tot_conn, "connections", False), (tot_disc, "disconnections", False),
+    for num, lbl, bad in [(tot_conn, "connections", False),
+                          (pam, "PAM (→ Kerberos)", False),
+                          (direct, "direct (non-PAM)", False),
+                          (tot_disc, "disconnections", False),
                           (tot_fail, "auth failures", True), (len(instances), "instances", False)]:
         cls = " bad" if (bad and num) else ""
         p.append(f'<div class="kpi{cls}"><div class="num">{num:,}</div>'
@@ -449,6 +472,11 @@ def build_html(buckets, user_tot, authtype_fail, instances, freq, path):
     p.append('<div class="card"><h2>Top auth-failure users</h2>'
              '<div class="cap">who is bombing the KDC / PAM with bad credentials</div>'
              + svg_hbars(fail_items, "--s-fail", "no auth failures in this selection")
+             + "</div>")
+    p.append('<div class="card"><h2>Connections by authentication method</h2>'
+             f'<div class="cap">PAM {pam:,} (delegates to Kerberos/KDC) &middot; '
+             f'direct / non-PAM {direct:,}</div>'
+             + svg_hbars(method_items, "--s-conn", "no successful connections")
              + "</div>")
     p.append('<div class="card"><h2>Top talkers — connections</h2>'
              + svg_hbars(conn_items, "--s-conn") + "</div>")
@@ -491,20 +519,20 @@ def cmd_report(args):
     dirs = find_event_dirs(args.dirs)
     if not dirs:
         sys.exit(f"no instance folders with {EVENTS} found (run `parse` first)")
-    buckets, user_tot, authtype_fail, instances = load_events(dirs, args.freq)
+    buckets, user_tot, authtype_fail, authtype_conn, instances = load_events(dirs, args.freq)
     os.makedirs(args.out_dir, exist_ok=True)
 
     bpath = os.path.join(args.out_dir, "report_buckets.csv")
     nrows = write_buckets_csv(buckets, bpath)
     spath = os.path.join(args.out_dir, "report_summary.txt")
-    text = write_summary_txt(user_tot, authtype_fail, instances, args.freq, spath)
+    text = write_summary_txt(user_tot, authtype_fail, authtype_conn, instances, args.freq, spath)
 
     print(text)
     print(f"Wrote {bpath} ({nrows} rows)")
     print(f"Wrote {spath}")
     if not args.no_html:
         hpath = os.path.join(args.out_dir, "report.html")
-        build_html(buckets, user_tot, authtype_fail, instances, args.freq, hpath)
+        build_html(buckets, user_tot, authtype_fail, authtype_conn, instances, args.freq, hpath)
         print(f"Wrote {hpath}")
 
 
