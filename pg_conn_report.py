@@ -547,7 +547,7 @@ def build_html(buckets, user_tot, authtype_fail, authtype_conn, inst_minute, ins
              f'direct / non-PAM {direct:,}</div>'
              + svg_hbars(method_items, "--s-conn", "no successful connections")
              + "</div>")
-    p.append('<div class="card"><h2>Top talkers — connections</h2>'
+    p.append('<div class="card"><h2>Top talkers by connections</h2>'
              + svg_hbars(conn_items, "--s-conn") + "</div>")
 
     # per-instance time series — interactive (granularity switch + hover), rendered in JS
