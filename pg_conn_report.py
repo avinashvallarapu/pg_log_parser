@@ -32,7 +32,9 @@ db=, session=, remote=) are authoritative, so attribution is independent of auth
 — the same tool serves lab (scram) and production (PAM/Kerberos) logs.
 
 Examples:
-  pg_conn_report.py parse  logs/ --freq-note-not-needed        # -> events.csv per folder
+  pg_conn_report.py parse  logs/                       # parse every instance under logs/
+  pg_conn_report.py parse  logs/pghost01__main         # parse just ONE instance
+  pg_conn_report.py parse  logs/ --skip-existing       # only parse instances not yet done
   pg_conn_report.py report logs/ --out-dir report --freq 300
   pg_conn_report.py report logs/pghost01__main logs/pghost02__main --out-dir r
 """
@@ -171,15 +173,36 @@ def instance_dirs_under(root, pattern):
     return dirs
 
 
+def events_up_to_date(instance_dir, logs):
+    """True if events.csv exists and is newer than every source log (nothing to redo)."""
+    out = os.path.join(instance_dir, EVENTS)
+    if not os.path.isfile(out):
+        return False
+    return os.path.getmtime(out) >= max(os.path.getmtime(f) for f in logs)
+
+
 def cmd_parse(args):
-    dirs = instance_dirs_under(args.root, args.glob)
+    # each ROOT can be an instance folder itself or a directory containing several;
+    # multiple ROOTs let you target a specific subset. Dedup while preserving order.
+    seen, dirs = set(), []
+    for root in args.roots:
+        for d in instance_dirs_under(root, args.glob):
+            rp = os.path.realpath(d)
+            if rp not in seen:
+                seen.add(rp)
+                dirs.append(d)
     if not dirs:
-        sys.exit(f"no instance folders with logs matching '{args.glob}' under {args.root}")
-    grand = 0
+        sys.exit(f"no instance folders with logs matching '{args.glob}' under {args.roots}")
+
+    grand = parsed = skipped = 0
     for d in dirs:
         name = os.path.basename(os.path.normpath(d))
-        server, cluster = split_instance(name, args.sep)
         logs = find_log_files(d, args.glob)
+        if args.skip_existing and events_up_to_date(d, logs):
+            print(f"skipped {name:28} (events.csv already up to date)")
+            skipped += 1
+            continue
+        server, cluster = split_instance(name, args.sep)
         n = 0
         out = os.path.join(d, EVENTS)
         with open(out, "w", newline="") as fh:
@@ -189,8 +212,9 @@ def cmd_parse(args):
                 w.writerow(ev)
                 n += 1
         grand += n
-        print(f"parsed {name:28} {n:>7} events -> {out}")
-    print(f"done: {len(dirs)} instance(s), {grand} events")
+        parsed += 1
+        print(f"parsed  {name:28} {n:>7} events -> {out}")
+    print(f"done: {parsed} parsed, {skipped} skipped, {grand} events")
 
 
 # --- stage 2: report --------------------------------------------------------------
@@ -493,7 +517,12 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
 
     p = sub.add_parser("parse", help="logs -> normalized events.csv per instance folder")
-    p.add_argument("root", help="directory containing <server>__<cluster> instance folders")
+    p.add_argument("roots", nargs="+",
+                   help="one or more instance folders (<server>__<cluster>) or roots "
+                        "containing them; pass a single folder to parse just that instance")
+    p.add_argument("--skip-existing", action="store_true",
+                   help="skip an instance whose events.csv is newer than all its logs "
+                        "(incremental: don't re-parse instances already done)")
     p.add_argument("--sep", default="__", help="server/cluster separator in folder names (default '__')")
     p.add_argument("--glob", default=DEFAULT_GLOB, help=f"log filename glob (default '{DEFAULT_GLOB}')")
     p.set_defaults(func=cmd_parse)
