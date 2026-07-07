@@ -1,0 +1,10 @@
+# Never commit logs or generated reports — they can contain real users, DBs, IPs.
+logs/
+report/
+**/events.csv
+*.log
+
+# Python / OS cruft
+__pycache__/
+*.pyc
+.DS_Store
